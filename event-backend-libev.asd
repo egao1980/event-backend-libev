@@ -6,7 +6,7 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.2"
+  :version "0.2.3"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "egao1980"
   :license "MIT"
@@ -54,11 +54,15 @@
                 :files (("grovel/darwin-arm64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))))))
 
 (defsystem "event-backend-libev/tests"
-  :depends-on ("event-backend-libev" "event-protocol/conformance" "rove")
+  :depends-on ("event-backend-libev" "event-protocol/conformance" "rove"
+               "bordeaux-threads")
   :pathname "tests"
   :serial t
   :components ((:file "package")
-               (:file "conformance"))
+               (:file "conformance")
+               (:file "threads"))
   :perform (test-op (o c)
              (unless (symbol-call :event-backend-libev/tests :run-conformance)
-               (error "event-protocol/conformance failed against libev"))))
+               (error "event-protocol/conformance failed against libev"))
+             (unless (symbol-call :rove :run-suite :event-backend-libev/tests)
+               (error "event-backend-libev/tests failed"))))

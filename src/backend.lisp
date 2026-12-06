@@ -1,18 +1,25 @@
 (in-package #:event-backend-libev)
 
-(defvar *ev-callbacks* (make-hash-table :test #'eql))
+;;; #27: watcher entries live on their LIBEV-LOOP (CALLBACKS table), never in
+;;; a process-global table. A loop is driven by one thread at a time; RUN
+;;; binds *EV-LOOP*, so a libev callback finds its loop's table in its own
+;;; thread's binding. No lock, nothing shared between loops on different
+;;; threads (as event-backend-libuv #31).
+
+(defvar *ev-loop* nil
+  "The LIBEV-LOOP whose ev_run is on this thread's stack (bound by RUN).")
 
 (defun %addr (ptr) (pointer-address ptr))
 
-(defun %register (ptr kind data)
-  (setf (gethash (%addr ptr) *ev-callbacks*) (cons kind data))
+(defun %register (loop ptr kind data)
+  (setf (gethash (%addr ptr) (libev-loop-callbacks loop)) (cons kind data))
   ptr)
 
-(defun %unregister (ptr)
-  (remhash (%addr ptr) *ev-callbacks*))
+(defun %unregister (loop ptr)
+  (remhash (%addr ptr) (libev-loop-callbacks loop)))
 
-(defun %lookup (ptr)
-  (gethash (%addr ptr) *ev-callbacks*))
+(defun %lookup (loop ptr)
+  (and loop (gethash (%addr ptr) (libev-loop-callbacks loop))))
 
 (defun %ensure-loop-open (loop)
   (when (libev-loop-closed-p loop)
@@ -60,7 +67,10 @@
    (closed :initform nil :accessor libev-loop-closed-p)
    (running :initform nil :accessor libev-loop-running-p)
    (closing :initform nil :accessor libev-loop-closing-p)
-   (submit-pool :initform nil :accessor libev-loop-submit-pool)))
+   (submit-pool :initform nil :accessor libev-loop-submit-pool)
+   (callbacks :initform (make-hash-table :test #'eql) :reader libev-loop-callbacks
+              :documentation "Watcher address → (KIND . PLIST), for this loop's
+callbacks (#27).")))
 
 (defclass libev-handle (event-handle)
   ((ptr :initarg :ptr :reader libev-handle-ptr)
@@ -81,7 +91,8 @@
 
 (defcallback %ev-timer-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop revents))
-  (let ((entry (%lookup w)))
+  (let* ((lp *ev-loop*)
+         (entry (%lookup lp w)))
     (when entry
       (let* ((data (cdr entry))
              (fn (getf data :fn))
@@ -91,8 +102,8 @@
         (unwind-protect
              (when (and fn eh (not (event-handle-canceled-p eh)))
                (funcall fn))
-          (when (%lookup w)
-            (%unregister w)
+          (when (%lookup lp w)
+            (%unregister lp w)
             (foreign-free w))
           (when eh
             (setf (event-handle-canceled-p eh) t
@@ -100,7 +111,8 @@
 
 (defcallback %ev-idle-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop revents))
-  (let ((entry (%lookup w)))
+  (let* ((lp *ev-loop*)
+         (entry (%lookup lp w)))
     (when entry
       (let* ((data (cdr entry))
              (fn (getf data :fn))
@@ -110,8 +122,8 @@
         (unwind-protect
              (when (and fn eh (not (event-handle-canceled-p eh)))
                (funcall fn))
-          (when (%lookup w)
-            (%unregister w)
+          (when (%lookup lp w)
+            (%unregister lp w)
             (foreign-free w))
           (when eh
             (setf (event-handle-canceled-p eh) t
@@ -119,7 +131,7 @@
 
 (defcallback %ev-async-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop revents))
-  (let ((entry (%lookup w)))
+  (let ((entry (%lookup *ev-loop* w)))
     (when entry
       (let ((ev-loop (getf (cdr entry) :loop)))
         (dolist (fn (nreverse (%steal-wake-queue ev-loop)))
@@ -129,7 +141,7 @@
 
 (defcallback %ev-io-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop))
-  (let ((entry (%lookup w)))
+  (let ((entry (%lookup *ev-loop* w)))
     (when entry
       (let* ((data (cdr entry))
              (fn (getf data :fn))
@@ -152,14 +164,15 @@
       (ev-async-start loop-ptr async-ptr)
       ;; Don't keep the loop alive solely for the wake notifier.
       (ev-unref loop-ptr)
-      (%register async-ptr :async (list :loop loop))
+      (%register loop async-ptr :async (list :loop loop))
       loop)))
 
 
 (defmethod run ((backend libev-backend) (loop libev-loop) &key (stop-when-idle t))
   (%ensure-loop-open loop)
   (with-event-loop-var (loop)
-    (let ((loop-ptr (libev-loop-ptr loop)))
+    (let ((loop-ptr (libev-loop-ptr loop))
+          (*ev-loop* loop))
       (setf (libev-loop-running-p loop) t)
       (unless stop-when-idle
         (ev-ref loop-ptr))
@@ -188,7 +201,7 @@ callbacks, so off-loop calls are routed through the async wake watcher."
   (let* ((ptr (foreign-alloc :uint8 :count (foreign-type-size '(:struct ev-idle))))
          (eh (make-instance 'libev-handle :loop loop :ptr ptr :kind :idle)))
     (%ev-idle-init ptr (callback %ev-idle-cb))
-    (%register ptr :idle (list :fn function :event-handle eh :loop loop))
+    (%register loop ptr :idle (list :fn function :event-handle eh :loop loop))
     (ev-idle-start (libev-loop-ptr loop) ptr)
     eh))
 
@@ -198,7 +211,7 @@ callbacks, so off-loop calls are routed through the async wake watcher."
          (eh (make-instance 'libev-handle :loop loop :ptr ptr :kind :timer))
          (fn (or callback (lambda ()))))
     (%ev-timer-init ptr (callback %ev-timer-cb) seconds 0d0)
-    (%register ptr :timer (list :fn fn :event-handle eh :loop loop))
+    (%register loop ptr :timer (list :fn fn :event-handle eh :loop loop))
     (ev-timer-start (libev-loop-ptr loop) ptr)
     eh))
 
@@ -207,12 +220,12 @@ callbacks, so off-loop calls are routed through the async wake watcher."
   (let ((ptr (libev-handle-ptr handle))
         (loop (event-handle-loop handle)))
     ;; Idempotent: callbacks free the watcher after fire.
-    (when (and (pointerp ptr) (not (null-pointer-p ptr)) (%lookup ptr))
+    (when (and (pointerp ptr) (not (null-pointer-p ptr)) (%lookup loop ptr))
       (case (libev-handle-kind handle)
         (:timer (ignore-errors (ev-timer-stop (libev-loop-ptr loop) ptr)))
         (:idle (ignore-errors (ev-idle-stop (libev-loop-ptr loop) ptr)))
         (:io (ignore-errors (ev-io-stop (libev-loop-ptr loop) ptr))))
-      (%unregister ptr)
+      (%unregister loop ptr)
       (ignore-errors (foreign-free ptr))
       (setf (slot-value handle 'ptr) (cffi:null-pointer))))
   handle)
@@ -234,7 +247,7 @@ callbacks, so off-loop calls are routed through the async wake watcher."
          (eh (make-instance 'libev-handle :loop loop :ptr ptr :kind :io))
          (events (%ev-io-events direction)))
     (%ev-io-init ptr (callback %ev-io-cb) fd events)
-    (%register ptr :io (list :fn callback :event-handle eh :loop loop))
+    (%register loop ptr :io (list :fn callback :event-handle eh :loop loop))
     (ev-io-start (libev-loop-ptr loop) ptr)
     eh))
 
@@ -248,7 +261,7 @@ callbacks, so off-loop calls are routed through the async wake watcher."
     (error 'event-canceled :handle handle :message "update-io on canceled handle"))
   (let* ((ptr (libev-handle-ptr handle))
          (loop (event-handle-loop handle))
-         (entry (%lookup ptr))
+         (entry (%lookup loop ptr))
          (events (%ev-io-events direction)))
     (unless (and (pointerp ptr) (not (null-pointer-p ptr)) entry loop)
       (error 'event-io-error :message "update-io: io handle not registered"
@@ -283,7 +296,7 @@ callbacks, so off-loop calls are routed through the async wake watcher."
     (let ((async (libev-loop-async loop))
           (ptr (libev-loop-ptr loop)))
       (ignore-errors (ev-async-stop ptr async))
-      (%unregister async)
+      (%unregister loop async)
       (foreign-free async)
       (ev-loop-destroy ptr)
       (setf (libev-loop-closed-p loop) t
@@ -307,10 +320,9 @@ callbacks, so off-loop calls are routed through the async wake watcher."
       (maphash (lambda (addr entry)
                  (declare (ignore addr))
                  (let ((data (cdr entry)))
-                   (when (and (eq (getf data :loop) loop)
-                              (getf data :event-handle))
+                   (when (getf data :event-handle)
                      (push (getf data :event-handle) handles))))
-               *ev-callbacks*)
+               (libev-loop-callbacks loop))
       (dolist (h handles)
         (cancel backend h))
       (ev-break ptr +evbreak-all+)
