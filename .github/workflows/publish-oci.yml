@@ -79,7 +79,9 @@ jobs:
       - name: ASDF registry for grovel
         shell: bash
         run: |
-          echo "CL_SOURCE_REGISTRY=$(pwd)//:$(pwd)/${CL_REPOSITORY_CLIENT_DIR}//:$HOME/.local/share/cl-repository/systems//:" >> "$GITHUB_ENV"
+          # Checkout + installed systems. The grovel load needs no client tree
+          # (CL_REPOSITORY_CLIENT_DIR is absolute and only cl-oci in 0.27.77+).
+          echo "CL_SOURCE_REGISTRY=$(pwd)//:$HOME/.local/share/cl-repository/systems//:" >> "$GITHUB_ENV"
 
       - name: Build libev + stage grovel
         env:
