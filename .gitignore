@@ -6,3 +6,5 @@ grovel/
 *~
 .DS_Store
 qlfile.lock
+cl-repo.lock
+.cl-repository/
