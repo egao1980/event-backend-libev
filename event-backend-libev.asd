@@ -6,7 +6,7 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.3"
+  :version "0.2.4"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "egao1980"
   :license "MIT"
@@ -60,7 +60,9 @@
   :serial t
   :components ((:file "package")
                (:file "conformance")
-               (:file "threads"))
+               (:file "threads")
+               ;; 0.2.4: DEFER runs in the order deferred (#31)
+               (:file "defer-test"))
   :perform (test-op (o c)
              (unless (symbol-call :event-backend-libev/tests :run-conformance)
                (error "event-protocol/conformance failed against libev"))

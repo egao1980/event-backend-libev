@@ -68,6 +68,11 @@
    (running :initform nil :accessor libev-loop-running-p)
    (closing :initform nil :accessor libev-loop-closing-p)
    (submit-pool :initform nil :accessor libev-loop-submit-pool)
+   ;; #31: DEFER's FIFO, (handle . function) entries oldest first, drained by
+   ;; one idle watcher per loop (DEFER-IDLE, made on first use). Loop thread only.
+   (defer-queue :initform nil :accessor libev-loop-defer-queue)
+   (defer-tail :initform nil :accessor libev-loop-defer-tail)
+   (defer-idle :initform nil :accessor libev-loop-defer-idle)
    (callbacks :initform (make-hash-table :test #'eql) :reader libev-loop-callbacks
               :documentation "Watcher address → (KIND . PLIST), for this loop's
 callbacks (#27).")))
@@ -109,25 +114,46 @@ callbacks (#27).")))
             (setf (event-handle-canceled-p eh) t
                   (slot-value eh 'ptr) (cffi:null-pointer))))))))
 
-(defcallback %ev-idle-cb :void ((loop :pointer) (w :pointer) (revents :int))
+(defun %defer-enqueue (loop entry)
+  (let ((cell (list entry)))
+    (if (libev-loop-defer-tail loop)
+        (setf (cdr (libev-loop-defer-tail loop)) cell)
+        (setf (libev-loop-defer-queue loop) cell))
+    (setf (libev-loop-defer-tail loop) cell)))
+
+(defun %defer-take-all (loop)
+  "LOOP's deferred entries, oldest first; the queue is left empty."
+  (prog1 (libev-loop-defer-queue loop)
+    (setf (libev-loop-defer-queue loop) nil
+          (libev-loop-defer-tail loop) nil)))
+
+(defun %defer-done (eh)
+  ;; As before 0.2.4: a handle whose callback ran reads as canceled.
+  (setf (event-handle-canceled-p eh) t))
+
+(defcallback %ev-defer-cb :void ((loop :pointer) (w :pointer) (revents :int))
+  ;; #31: one idle watcher per loop runs the entries queued when it fires, in
+  ;; order; an entry deferred meanwhile runs on a later iteration (asyncio
+  ;; call_soon). A non-local exit puts the entries not run back.
   (declare (ignore loop revents))
   (let* ((lp *ev-loop*)
-         (entry (%lookup lp w)))
-    (when entry
-      (let* ((data (cdr entry))
-             (fn (getf data :fn))
-             (eh (getf data :event-handle))
-             (ev-loop (getf data :loop)))
-        (ev-idle-stop (libev-loop-ptr ev-loop) w)
-        (unwind-protect
-             (when (and fn eh (not (event-handle-canceled-p eh)))
-               (funcall fn))
-          (when (%lookup lp w)
-            (%unregister lp w)
-            (foreign-free w))
-          (when eh
-            (setf (event-handle-canceled-p eh) t
-                  (slot-value eh 'ptr) (cffi:null-pointer))))))))
+         (batch (and lp (%defer-take-all lp))))
+    (unwind-protect
+         (loop while batch
+               do (destructuring-bind (eh . fn) (pop batch)
+                    (unless (event-handle-canceled-p eh)
+                      (%defer-done eh)
+                      (funcall fn))))
+      (when lp
+        (when batch
+          (setf (cdr (last batch)) (libev-loop-defer-queue lp)
+                (libev-loop-defer-queue lp) batch)
+          (unless (libev-loop-defer-tail lp)
+            (setf (libev-loop-defer-tail lp) (last batch))))
+        (when (and (null (libev-loop-defer-queue lp))
+                   (libev-loop-defer-idle lp)
+                   (pointer-eq w (libev-loop-defer-idle lp)))
+          (ev-idle-stop (libev-loop-ptr lp) w))))))
 
 (defcallback %ev-async-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop revents))
@@ -196,13 +222,20 @@ callbacks, so off-loop calls are routed through the async wake watcher."
                    (ev-break (libev-loop-ptr loop) +evbreak-one+))))
   loop)
 
+(defun %ensure-defer-idle (loop)
+  "LOOP's one DEFER idle watcher, made on first use."
+  (or (libev-loop-defer-idle loop)
+      (let ((ptr (foreign-alloc :uint8 :count (foreign-type-size '(:struct ev-idle)))))
+        (%ev-idle-init ptr (callback %ev-defer-cb))
+        (setf (libev-loop-defer-idle loop) ptr))))
+
 (defmethod defer ((backend libev-backend) (loop libev-loop) function &key)
+  "#31: FUNCTION runs after the functions deferred before it (FIFO)."
   (%ensure-loop-open loop)
-  (let* ((ptr (foreign-alloc :uint8 :count (foreign-type-size '(:struct ev-idle))))
-         (eh (make-instance 'libev-handle :loop loop :ptr ptr :kind :idle)))
-    (%ev-idle-init ptr (callback %ev-idle-cb))
-    (%register loop ptr :idle (list :fn function :event-handle eh :loop loop))
-    (ev-idle-start (libev-loop-ptr loop) ptr)
+  (let ((idle (%ensure-defer-idle loop))
+        (eh (make-instance 'libev-handle :loop loop :ptr (cffi:null-pointer) :kind :deferred)))
+    (%defer-enqueue loop (cons eh function))
+    (ev-idle-start (libev-loop-ptr loop) idle)
     eh))
 
 (defmethod sleep* ((backend libev-backend) (loop libev-loop) seconds &key callback)
@@ -325,6 +358,13 @@ callbacks, so off-loop calls are routed through the async wake watcher."
                (libev-loop-callbacks loop))
       (dolist (h handles)
         (cancel backend h))
+      (dolist (entry (%defer-take-all loop))
+        (cancel backend (car entry)))
+      (let ((idle (libev-loop-defer-idle loop)))
+        (when idle
+          (ignore-errors (ev-idle-stop ptr idle))
+          (foreign-free idle)
+          (setf (libev-loop-defer-idle loop) nil)))
       (ev-break ptr +evbreak-all+)
       (ignore-errors (ev-async-send ptr async))
       (setf (libev-loop-closing-p loop) t)
