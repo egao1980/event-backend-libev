@@ -18,6 +18,8 @@ ros -e '(asdf:load-asd "event-backend-libev.asd")' \
 
 `submit` with no `:executor` uses a per-loop [`cl-stack-executors`](https://github.com/egao1980/cl-stack-executors) thread pool. Pass a function of one thunk to override.
 
+`defer` runs callbacks in the order they were deferred, as asyncio `call_soon` does; one deferred from a callback runs on a later loop iteration (0.2.4, [#31](https://github.com/egao1980/event-backend-libev/issues/31)). One idle watcher per loop drains a FIFO.
+
 ## Overlay
 
 ```bash
