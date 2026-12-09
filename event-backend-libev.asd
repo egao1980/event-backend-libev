@@ -8,7 +8,7 @@
 (defsystem "event-backend-libev"
   :version "0.2.4"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("cffi-grovel" "asdf-native")
   :depends-on ("cffi" (:version "event-protocol" "0.2.2") "cl-stack-executors")
