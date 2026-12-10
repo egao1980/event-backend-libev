@@ -26,30 +26,18 @@
     (error 'event-loop-error :message "event loop is closed"))
   loop)
 
-;;; sb-ext:atomic-swap / atomic-exchange are missing on several SBCL builds;
-;;; compare-and-swap is the portable primitive for cons-cell places.
+;;; The wake queue: an atomic-protocol stack, pushed from any thread, emptied
+;;; by the loop thread. Until 0.2.5 it was a plain PUSH / SHIFTF off SBCL: a
+;;; push between the loop's read and clear was lost (as event-backend-libuv,
+;;; python-backend-cffi#48).
 (defun %steal-wake-queue (loop)
   "Atomically take and clear LOOP's wake-queue (newest-first)."
-  #+sbcl
-  (return-from %steal-wake-queue
-    (loop for old = (slot-value loop 'wake-queue)
-          when (eq (sb-ext:compare-and-swap
-                    (slot-value loop 'wake-queue) old nil)
-                   old)
-            return old))
-  (shiftf (libev-loop-wake-queue loop) nil))
+  (stack-atomic:atomic-pop-all (%wake-queue loop)))
 
 (defun %push-wake-queue (loop function)
   "Atomically push FUNCTION onto LOOP's wake-queue."
-  #+sbcl
-  (return-from %push-wake-queue
-    (loop for old = (slot-value loop 'wake-queue)
-          when (eq (sb-ext:compare-and-swap
-                    (slot-value loop 'wake-queue)
-                    old (cons function old))
-                   old)
-            return function))
-  (push function (libev-loop-wake-queue loop)))
+  (stack-atomic:atomic-push function (%wake-queue loop))
+  function)
 
 (defclass libev-backend (event-backend)
   ()
@@ -63,7 +51,7 @@
 (defclass libev-loop (event-loop)
   ((ptr :initarg :ptr :reader libev-loop-ptr)
    (async :initarg :async :reader libev-loop-async)
-   (wake-queue :initform nil :accessor libev-loop-wake-queue)
+   (wake-queue :initform (stack-atomic:make-atomic-reference :value '()) :reader %wake-queue)
    (closed :initform nil :accessor libev-loop-closed-p)
    (running :initform nil :accessor libev-loop-running-p)
    (closing :initform nil :accessor libev-loop-closing-p)

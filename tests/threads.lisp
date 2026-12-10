@@ -46,3 +46,36 @@
          (results (mapcar (lambda (th) (%join-within th 60)) threads)))
     (ok (every (lambda (r) (eql r (* 2 n))) results)
         (format nil "callbacks per loop: ~S" results))))
+
+;;; 0.2.5: the wake queue was a plain PUSH / SHIFTF off SBCL; a push between
+;;; the loop thread's read and clear was lost.
+
+#-windows
+(deftest wake-calls-from-many-threads-all-run
+  (let* ((eb (make-libev-backend))
+         (el (make-event-loop eb))
+         (threads 4)
+         (per 5000)
+         (ran 0))                       ; loop thread only
+    (unwind-protect
+         (let ((wakers nil))
+           (defer eb el
+             (lambda ()
+               (setf wakers
+                     (loop for i below threads
+                           collect (bt:make-thread
+                                    (lambda ()
+                                      (dotimes (k per)
+                                        (wake-call eb el (lambda () (incf ran)))))
+                                    :name "waker")))
+               ;; STOP queued after every waker is done: whatever was queued
+               ;; before it runs first, in its batch or an earlier one
+               (bt:make-thread
+                (lambda ()
+                  (mapc #'bt:join-thread wakers)
+                  (wake-call eb el (lambda () (stop eb el))))
+                :name "stopper")))
+           (run eb el :stop-when-idle nil)
+           (ok (= ran (* threads per))
+               (format nil "~D of ~D wake callbacks ran" ran (* threads per))))
+      (close-event-loop eb el))))
