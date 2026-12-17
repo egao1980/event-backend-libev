@@ -201,9 +201,11 @@ callbacks (#27).")))
 
 (defmethod stop ((backend libev-backend) (loop libev-loop))
   "Stop LOOP. Safe from any thread: ev_break is only valid inside ev_run
-callbacks, so off-loop calls are routed through the async wake watcher."
+callbacks, so other calls are routed through the async wake watcher. On a loop
+that is not running the routed stop waits in the wake queue, so the next RUN
+returns at once and uses it up (event-protocol STOP; #37)."
   (%ensure-loop-open loop)
-  (if (eq loop *event-loop*)
+  (if (and (eq loop *event-loop*) (libev-loop-running-p loop))
       (ev-break (libev-loop-ptr loop) +evbreak-one+)
       (wake-call backend loop
                  (lambda ()
