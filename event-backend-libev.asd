@@ -6,12 +6,12 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.5"
+  :version "0.2.6"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("cffi-grovel" "asdf-native")
-  :depends-on ("cffi" (:version "event-protocol" "0.2.2") "cl-stack-executors"
+  :depends-on ("cffi" (:version "event-protocol" "0.7.3") "cl-stack-executors"
                (:version "atomic-protocol" "0.1.2"))
   :serial t
   :pathname "src"
@@ -63,7 +63,9 @@
                (:file "conformance")
                (:file "threads")
                ;; 0.2.4: DEFER runs in the order deferred (#31)
-               (:file "defer-test"))
+               (:file "defer-test")
+               ;; 0.2.6: STOP before RUN is kept (#37)
+               (:file "stop-test"))
   :perform (test-op (o c)
              (unless (symbol-call :event-backend-libev/tests :run-conformance)
                (error "event-protocol/conformance failed against libev"))
