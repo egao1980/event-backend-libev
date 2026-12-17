@@ -89,7 +89,9 @@ jobs:
             /*) ;;
             *) client="${root}/${client}" ;;
           esac
-          echo "CL_SOURCE_REGISTRY=${root}//:${client}//:${HOME}/.local/share/cl-repository/systems//:" >> "$GITHUB_ENV"
+          # Installed systems before the client tree: the client bundles older
+          # protocol versions (event-protocol 0.7.0 under a 0.7.3 pin, #39).
+          echo "CL_SOURCE_REGISTRY=${root}//:${HOME}/.local/share/cl-repository/systems//:${client}//:" >> "$GITHUB_ENV"
 
       - name: Build libev + stage grovel
         env:
