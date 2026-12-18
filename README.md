@@ -1,5 +1,10 @@
 # event-backend-libev
 
+On Unix, loading libev registers `make-libev-backend` when no default exists.
+Loading libuv takes precedence in either load order.
+`run-promise` and `await` can then create a loop on demand. Explicit backend
+choices and dynamic bindings still take priority.
+
 MIT. **libev** backend for [`event-protocol`](https://github.com/egao1980/event-protocol) — Unix second backend (Woo-adjacent). **No Windows** (libev limitation).
 
 | | |
