@@ -6,12 +6,12 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.6"
+  :version "0.2.7"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("cffi-grovel" "asdf-native")
-  :depends-on ("cffi" (:version "event-protocol" "0.7.3") "cl-stack-executors"
+  :depends-on ("cffi" (:version "event-protocol" "0.8.0") "cl-stack-executors"
                (:version "atomic-protocol" "0.1.2"))
   :serial t
   :pathname "src"
@@ -44,15 +44,15 @@
   (:cl-repo
    (:provides ("event-backend-libev")
     :overlays
-    ((:platform (:os "linux" :arch "amd64")
-      :layers ((:role "cffi-grovel-output"
-                :files (("grovel/linux-amd64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))
-     (:platform (:os "linux" :arch "arm64")
-      :layers ((:role "cffi-grovel-output"
-                :files (("grovel/linux-arm64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))
-     (:platform (:os "darwin" :arch "arm64")
-      :layers ((:role "cffi-grovel-output"
-                :files (("grovel/darwin-arm64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))))))
+              ((:platform (:os "linux" :arch "amd64")
+                :layers ((:role "cffi-grovel-output"
+                          :files (("grovel/linux-amd64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))
+               (:platform (:os "linux" :arch "arm64")
+                :layers ((:role "cffi-grovel-output"
+                          :files (("grovel/linux-arm64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))
+               (:platform (:os "darwin" :arch "arm64")
+                :layers ((:role "cffi-grovel-output"
+                          :files (("grovel/darwin-arm64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))))))
 
 (defsystem "event-backend-libev/tests"
   :depends-on ("event-backend-libev" "event-protocol/conformance" "rove"

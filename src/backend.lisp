@@ -48,6 +48,9 @@
                    :message "libev backend is Unix-only (no Windows)")
   (make-instance 'libev-backend))
 
+#-windows
+(register-event-backend-maker #'make-libev-backend)
+
 (defclass libev-loop (event-loop)
   ((ptr :initarg :ptr :reader libev-loop-ptr)
    (async :initarg :async :reader libev-loop-async)

@@ -8,6 +8,8 @@
     (unsupported-operation () t))
   #-windows
   (progn
+    (assert (typep (funcall event-protocol:*default-event-backend-maker*)
+                   'event-protocol:event-backend))
     (setf event-protocol/conformance:*test-backend-maker*
-          (lambda () (make-libev-backend)))
+          #'make-libev-backend)
     (rove:run (asdf:find-system "event-protocol/conformance"))))
