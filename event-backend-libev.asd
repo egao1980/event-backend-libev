@@ -55,7 +55,8 @@
                           :files (("grovel/darwin-arm64/grovel.cffi.lisp" . "grovel.cffi.lisp")))))))))
 
 (defsystem "event-backend-libev/tests"
-  :depends-on ("event-backend-libev" "event-protocol/conformance" "rove"
+  :depends-on ("event-backend-libev" "event-protocol/conformance" (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2")
                "bordeaux-threads")
   :pathname "tests"
   :serial t
