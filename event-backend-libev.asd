@@ -6,13 +6,13 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.7"
+  :version "0.2.8"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("cffi-grovel" "asdf-native")
-  :depends-on ("cffi" (:version "event-protocol" "0.8.0") "cl-stack-executors"
-               (:version "atomic-protocol" "0.1.2"))
+  :depends-on ("cffi" (:version "event-protocol" "0.9.0") "cl-stack-executors"
+               (:version "atomic-protocol" "0.2.0"))
   :serial t
   :pathname "src"
   ;; Prefer overlay grovel-cache/ (no CC). Local-dev falls back to grovel-file.
