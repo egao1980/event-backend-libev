@@ -12,6 +12,7 @@
   :license "MIT"
   :defsystem-depends-on ("cffi-grovel" "asdf-native")
   :depends-on ("cffi" (:version "event-protocol" "0.9.0") "cl-stack-executors"
+               (:version "concurrency-protocol" "0.1.0")
                (:version "atomic-protocol" "0.2.0"))
   :serial t
   :pathname "src"
