@@ -39,6 +39,12 @@
   (stack-atomic:atomic-push function (%wake-queue loop))
   function)
 
+(defun %work-pending-p (loop)
+  "True while a SUBMIT task of LOOP is not finished or a WAKE-CALL is queued.
+In this order: a task queues its callback, then stops counting."
+  (or (submitted-work-p loop)
+      (not (null (stack-atomic:atomic-reference-value (%wake-queue loop))))))
+
 (defclass libev-backend (event-backend)
   ()
   (:default-initargs :name "libev"))
@@ -58,6 +64,10 @@
    (closed :initform nil :accessor libev-loop-closed-p)
    (running :initform nil :accessor libev-loop-running-p)
    (closing :initform nil :accessor libev-loop-closing-p)
+   ;; #45: a default RUN holds an ev_ref while %WORK-PENDING-P, and must tell
+   ;; ev_run's return on STOP from one on idle. Loop thread only.
+   (work-ref :initform nil :accessor libev-loop-work-ref-p)
+   (stopped :initform nil :accessor libev-loop-stopped-p)
    (submit-pool :initform nil :accessor libev-loop-submit-pool)
    ;; #31: DEFER's FIFO, (handle . function) entries oldest first, drained by
    ;; one idle watcher per loop (DEFER-IDLE, made on first use). Loop thread only.
@@ -146,6 +156,11 @@ callbacks (#27).")))
                    (pointer-eq w (libev-loop-defer-idle lp)))
           (ev-idle-stop (libev-loop-ptr lp) w))))))
 
+(defun %drop-work-ref (loop)
+  (when (libev-loop-work-ref-p loop)
+    (setf (libev-loop-work-ref-p loop) nil)
+    (ev-unref (libev-loop-ptr loop))))
+
 (defcallback %ev-async-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop revents))
   (let ((entry (%lookup *ev-loop* w)))
@@ -154,7 +169,9 @@ callbacks (#27).")))
         (dolist (fn (nreverse (%steal-wake-queue ev-loop)))
           (handler-case (funcall fn)
             (error (e)
-              (warn "wake callback error: ~A" e))))))))
+              (warn "wake callback error: ~A" e))))
+        (unless (%work-pending-p ev-loop)
+          (%drop-work-ref ev-loop))))))
 
 (defcallback %ev-io-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop))
@@ -185,22 +202,47 @@ callbacks (#27).")))
       loop)))
 
 
+(defun %run-until-idle (loop)
+  "The wake watcher is unref'd, so libev alone calls a loop with only queued wake
+callbacks or submitted work idle (#45). Hold a ref while there are any; look
+again after ev_run for one that raced its return."
+  (let ((loop-ptr (libev-loop-ptr loop)))
+    (loop
+      (when (and (%work-pending-p loop)
+                 (not (libev-loop-work-ref-p loop)))
+        (setf (libev-loop-work-ref-p loop) t)
+        (ev-ref loop-ptr))
+      (ev-run loop-ptr 0)
+      (when (or (libev-loop-stopped-p loop)
+                (not (%work-pending-p loop)))
+        (return)))))
+
 (defmethod run ((backend libev-backend) (loop libev-loop) &key (stop-when-idle t))
   (%ensure-loop-open loop)
   (with-event-loop-var (loop)
     (let ((loop-ptr (libev-loop-ptr loop))
           (*ev-loop* loop))
-      (setf (libev-loop-running-p loop) t)
+      (setf (libev-loop-running-p loop) t
+            (libev-loop-stopped-p loop) nil)
       (unless stop-when-idle
         (ev-ref loop-ptr))
       (unwind-protect
-           (ev-run loop-ptr 0)
+           (if stop-when-idle
+               (%run-until-idle loop)
+               (ev-run loop-ptr 0))
+        ;; Before RUNNING-P goes down and LOOP may be destroyed (#35).
+        (if stop-when-idle
+            (%drop-work-ref loop)
+            (ev-unref loop-ptr))
         (setf (libev-loop-running-p loop) nil)
         (when (libev-loop-closing-p loop)
-          (%finalize-close-loop loop))
-        (unless stop-when-idle
-          (ev-unref loop-ptr)))))
+          (%finalize-close-loop loop)))))
   loop)
+
+(defun %break-loop (loop)
+  "End the ev_run of LOOP that is on this thread's stack."
+  (setf (libev-loop-stopped-p loop) t)
+  (ev-break (libev-loop-ptr loop) +evbreak-one+))
 
 (defmethod stop ((backend libev-backend) (loop libev-loop))
   "Stop LOOP. Safe from any thread: ev_break is only valid inside ev_run
@@ -209,10 +251,8 @@ that is not running the routed stop waits in the wake queue, so the next RUN
 returns at once and uses it up (event-protocol STOP; #37)."
   (%ensure-loop-open loop)
   (if (and (eq loop *event-loop*) (libev-loop-running-p loop))
-      (ev-break (libev-loop-ptr loop) +evbreak-one+)
-      (wake-call backend loop
-                 (lambda ()
-                   (ev-break (libev-loop-ptr loop) +evbreak-one+))))
+      (%break-loop loop)
+      (wake-call backend loop (lambda () (%break-loop loop))))
   loop)
 
 (defun %ensure-defer-idle (loop)
@@ -358,6 +398,7 @@ returns at once and uses it up (event-protocol STOP; #37)."
           (ignore-errors (ev-idle-stop ptr idle))
           (foreign-free idle)
           (setf (libev-loop-defer-idle loop) nil)))
+      (setf (libev-loop-stopped-p loop) t)
       (ev-break ptr +evbreak-all+)
       (ignore-errors (ev-async-send ptr async))
       (setf (libev-loop-closing-p loop) t)
