@@ -6,7 +6,7 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.8"
+  :version "0.2.9"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "Nikolai Matiushev"
   :license "MIT"

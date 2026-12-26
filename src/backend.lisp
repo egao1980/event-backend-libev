@@ -278,6 +278,9 @@ returns at once and uses it up (event-protocol STOP; #37)."
          (fn (or callback (lambda ()))))
     (%ev-timer-init ptr (callback %ev-timer-cb) seconds 0d0)
     (%register loop ptr :timer (list :fn fn :event-handle eh :loop loop))
+    ;; Relative timers start from libev's cached time, which can be stale
+    ;; after an idle loop or a long callback.
+    (ev-now-update (libev-loop-ptr loop))
     (ev-timer-start (libev-loop-ptr loop) ptr)
     eh))
 
