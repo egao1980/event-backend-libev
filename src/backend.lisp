@@ -60,6 +60,8 @@ In this order: a task queues its callback, then stops counting."
 (defclass libev-loop (event-loop)
   ((ptr :initarg :ptr :reader libev-loop-ptr)
    (async :initarg :async :reader libev-loop-async)
+   (wake-lock :initform (stack-concurrency:make-lock :name "libev wake")
+              :reader %wake-lock)
    (wake-queue :initform (stack-atomic:make-atomic-reference :value '()) :reader %wake-queue)
    (closed :initform nil :accessor libev-loop-closed-p)
    (running :initform nil :accessor libev-loop-running-p)
@@ -278,6 +280,9 @@ returns at once and uses it up (event-protocol STOP; #37)."
          (fn (or callback (lambda ()))))
     (%ev-timer-init ptr (callback %ev-timer-cb) seconds 0d0)
     (%register loop ptr :timer (list :fn fn :event-handle eh :loop loop))
+    ;; Relative timers start from libev's cached time, which can be stale
+    ;; after an idle loop or a long callback.
+    (ev-now-update (libev-loop-ptr loop))
     (ev-timer-start (libev-loop-ptr loop) ptr)
     eh))
 
@@ -341,16 +346,22 @@ returns at once and uses it up (event-protocol STOP; #37)."
       (ev-io-start (libev-loop-ptr loop) ptr))
     handle))
 
+(defun %send-wake (loop &optional (function nil queue-p))
+  ;; The loop may run FUNCTION as soon as it is queued. Check only before
+  ;; publishing it, and keep the native watcher alive through the send.
+  (stack-concurrency:with-lock ((%wake-lock loop))
+    (unless (or (libev-loop-closed-p loop) (libev-loop-closing-p loop))
+      (when queue-p
+        (%push-wake-queue loop function))
+      (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop))
+      (return-from %send-wake loop)))
+  (error 'event-loop-error :message "event loop is closed"))
+
 (defmethod wake ((backend libev-backend) (loop libev-loop))
-  (%ensure-loop-open loop)
-  (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop))
-  loop)
+  (%send-wake loop))
 
 (defmethod wake-call ((backend libev-backend) (loop libev-loop) function)
-  (%ensure-loop-open loop)
-  (%push-wake-queue loop function)
-  (wake backend loop)
-  loop)
+  (%send-wake loop function))
 
 (defun %wait-loop-stopped (loop)
   (loop while (libev-loop-running-p loop)
@@ -358,15 +369,16 @@ returns at once and uses it up (event-protocol STOP; #37)."
            #-sbcl (sleep 0.001)))
 
 (defun %finalize-close-loop (loop)
-  (unless (libev-loop-closed-p loop)
-    (let ((async (libev-loop-async loop))
-          (ptr (libev-loop-ptr loop)))
-      (ignore-errors (ev-async-stop ptr async))
-      (%unregister loop async)
-      (foreign-free async)
-      (ev-loop-destroy ptr)
-      (setf (libev-loop-closed-p loop) t
-            (libev-loop-closing-p loop) nil)))
+  (stack-concurrency:with-lock ((%wake-lock loop))
+    (unless (libev-loop-closed-p loop)
+      (let ((async (libev-loop-async loop))
+            (ptr (libev-loop-ptr loop)))
+        (ignore-errors (ev-async-stop ptr async))
+        (%unregister loop async)
+        (foreign-free async)
+        (ev-loop-destroy ptr)
+        (setf (libev-loop-closed-p loop) t
+              (libev-loop-closing-p loop) nil))))
   loop)
 
 (defun close-loop (loop)
@@ -400,8 +412,10 @@ returns at once and uses it up (event-protocol STOP; #37)."
           (setf (libev-loop-defer-idle loop) nil)))
       (setf (libev-loop-stopped-p loop) t)
       (ev-break ptr +evbreak-all+)
-      (ignore-errors (ev-async-send ptr async))
-      (setf (libev-loop-closing-p loop) t)
+      (stack-concurrency:with-lock ((%wake-lock loop))
+        (unless (libev-loop-closed-p loop)
+          (setf (libev-loop-closing-p loop) t)
+          (ignore-errors (ev-async-send ptr async))))
       (unless (and (libev-loop-running-p loop) (eq loop *event-loop*))
         (%wait-loop-stopped loop)
         (%finalize-close-loop loop))))

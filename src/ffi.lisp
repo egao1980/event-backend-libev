@@ -20,6 +20,8 @@
 (defcfun ("ev_ref" ev-ref) :void (loop :pointer))
 (defcfun ("ev_unref" ev-unref) :void (loop :pointer))
 
+(defcfun ("ev_now_update" ev-now-update) :void (loop :pointer))
+
 (defcfun ("ev_timer_start" ev-timer-start) :void (loop :pointer) (w :pointer))
 (defcfun ("ev_timer_stop" ev-timer-stop) :void (loop :pointer) (w :pointer))
 (defcfun ("ev_idle_start" ev-idle-start) :void (loop :pointer) (w :pointer))

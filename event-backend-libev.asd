@@ -6,12 +6,13 @@
     nil)
 
 (defsystem "event-backend-libev"
-  :version "0.2.8"
+  :version "0.2.9"
   :description "libev backend for event-protocol (Unix second backend; no Windows)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :defsystem-depends-on ("cffi-grovel" "asdf-native")
   :depends-on ("cffi" (:version "event-protocol" "0.9.0") "cl-stack-executors"
+               (:version "concurrency-protocol" "0.1.0")
                (:version "atomic-protocol" "0.2.0"))
   :serial t
   :pathname "src"
