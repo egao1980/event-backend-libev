@@ -8,3 +8,6 @@ grovel/
 qlfile.lock
 cl-repo.lock
 .cl-repository/
+.cl-repo-own-overlay.sexp
+grovel-cache/
+native/

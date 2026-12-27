@@ -57,8 +57,7 @@
 
 (defsystem "event-backend-libev/tests"
   :depends-on ("event-backend-libev" "event-protocol/conformance" (:version "rove" "0.15.1")
-               (:version "rove-fixtures" "0.1.2")
-               "bordeaux-threads")
+               (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -67,9 +66,11 @@
                ;; 0.2.4: DEFER runs in the order deferred (#31)
                (:file "defer-test")
                ;; 0.2.6: STOP before RUN is kept (#37)
-               (:file "stop-test"))
+               (:file "stop-test")
+               ;; 0.3.0: closing a loop that is in RUN (#35)
+               (:file "close-test"))
   :perform (test-op (o c)
-             (unless (symbol-call :event-backend-libev/tests :run-conformance)
-               (error "event-protocol/conformance failed against libev"))
-             (unless (symbol-call :rove :run-suite :event-backend-libev/tests)
-               (error "event-backend-libev/tests failed"))))
+                    (unless (symbol-call :event-backend-libev/tests :run-conformance)
+                      (error "event-protocol/conformance failed against libev"))
+                    (unless (symbol-call :rove :run-suite :event-backend-libev/tests)
+                      (error "event-backend-libev/tests failed"))))
