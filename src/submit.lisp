@@ -4,6 +4,9 @@
 
 (defmethod submit ((backend libev-backend) (loop libev-loop) thunk
                    &key callback error-callback executor)
+  "Signals EVENT-LOOP-ERROR once LOOP is closing or closed, before a pool is made
+or EXECUTOR is called (#53)."
+  (%ensure-loop-open loop)
   (call-next-method backend loop thunk
                     :callback callback
                     :error-callback error-callback

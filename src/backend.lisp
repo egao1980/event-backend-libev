@@ -96,17 +96,21 @@ callbacks (#27).")))
    (kind :initarg :kind :reader libev-handle-kind)))
 
 (defun %ensure-submit-pool (loop)
-  (or (libev-loop-submit-pool loop)
-      (setf (libev-loop-submit-pool loop)
-            (make-thread-pool
-             :name (format nil "event-submit-~A"
-                           (backend-name (event-loop-backend loop)))))))
+  "LOOP's submit pool, made on first use. Under STATE-LOCK: two threads share
+one, and none is made once CLOSE-LOOP has begun (#53)."
+  (stack-concurrency:with-lock ((%state-lock loop))
+    (%ensure-loop-open loop)
+    (or (libev-loop-submit-pool loop)
+        (setf (libev-loop-submit-pool loop)
+              (make-thread-pool
+               :name (format nil "event-submit-~A"
+                             (backend-name (event-loop-backend loop))))))))
 
 (defun %shutdown-submit-pool (loop)
-  (let ((pool (libev-loop-submit-pool loop)))
+  (let ((pool (stack-concurrency:with-lock ((%state-lock loop))
+                (shiftf (libev-loop-submit-pool loop) nil))))
     (when pool
-      (executor-shutdown pool :wait t)
-      (setf (libev-loop-submit-pool loop) nil))))
+      (executor-shutdown pool :wait t))))
 
 (defun %on-loop-thread-p (loop)
   "True inside a callback of LOOP. *EVENT-LOOP* does not tell: any thread can
@@ -434,17 +438,16 @@ and frees it."
 (defun close-loop (loop)
   "Close LOOP from any thread. While it is in RUN, that RUN ends and frees it:
 this waits for that, except on the loop's own thread, where it returns at once."
-  (%shutdown-submit-pool loop)
   (let ((next (stack-concurrency:with-lock ((%state-lock loop))
-                (let ((first (not (libev-loop-closing-p loop)))
-                      (runner (libev-loop-runner loop)))
+                (let ((first (not (libev-loop-closing-p loop))))
                   (setf (libev-loop-closing-p loop) t)
                   (cond ((libev-loop-closed-p loop) :done)
                         ((%on-loop-thread-p loop) :end-run)
-                        ((and first (null runner)) :finish)
+                        ((and first (null (libev-loop-runner loop))) :finish)
                         (t (when first
                              (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop)))
                            :wait))))))
+    (%shutdown-submit-pool loop)
     (ecase next
       (:done)
       (:end-run (%end-run-to-close loop))
