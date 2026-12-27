@@ -108,24 +108,16 @@ callbacks (#27).")))
       (setf (libev-loop-submit-pool loop) nil))))
 
 (defcallback %ev-timer-cb :void ((loop :pointer) (w :pointer) (revents :int))
+  ;; #51: the watcher goes before the callback runs. Freed after it, W can be
+  ;; the address of a watcher the callback has just started.
   (declare (ignore loop revents))
   (let* ((lp *ev-loop*)
          (entry (%lookup lp w)))
     (when entry
-      (let* ((data (cdr entry))
-             (fn (getf data :fn))
-             (eh (getf data :event-handle))
-             (ev-loop (getf data :loop)))
-        (ev-timer-stop (libev-loop-ptr ev-loop) w)
-        (unwind-protect
-             (when (and fn eh (not (event-handle-canceled-p eh)))
-               (funcall fn))
-          (when (%lookup lp w)
-            (%unregister lp w)
-            (foreign-free w))
-          (when eh
-            (setf (event-handle-canceled-p eh) t
-                  (slot-value eh 'ptr) (cffi:null-pointer))))))))
+      (let ((fn (getf (cdr entry) :fn))
+            (eh (getf (cdr entry) :event-handle)))
+        (cancel (event-loop-backend lp) eh)
+        (funcall fn)))))
 
 (defun %defer-enqueue (loop entry)
   (let ((cell (list entry)))
