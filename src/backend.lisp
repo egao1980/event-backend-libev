@@ -108,6 +108,11 @@ callbacks (#27).")))
       (executor-shutdown pool :wait t)
       (setf (libev-loop-submit-pool loop) nil))))
 
+(defun %on-loop-thread-p (loop)
+  "True inside a callback of LOOP. *EVENT-LOOP* does not tell: any thread can
+bind it (#55)."
+  (eq (libev-loop-runner loop) (stack-concurrency:current-thread)))
+
 (defun %break-loop (loop &optional (how +evbreak-one+))
   "End the ev_run of LOOP that is on this thread's stack."
   (setf (libev-loop-stopped-p loop) t)
@@ -280,7 +285,7 @@ that is not running the routed stop waits in the wake queue, so the next RUN
 returns at once and uses it up (event-protocol STOP; #37). A loop that is
 closing stops anyway."
   (cond ((and (libev-loop-closing-p loop) (not (libev-loop-closed-p loop))))
-        ((and (eq loop *event-loop*) (libev-loop-runner loop))
+        ((%on-loop-thread-p loop)
          (%break-loop loop))
         (t (wake-call backend loop (lambda () (%break-loop loop)))))
   loop)
@@ -432,7 +437,7 @@ this waits for that, except on the loop's own thread, where it returns at once."
                       (runner (libev-loop-runner loop)))
                   (setf (libev-loop-closing-p loop) t)
                   (cond ((libev-loop-closed-p loop) :done)
-                        ((eq runner (stack-concurrency:current-thread)) :end-run)
+                        ((%on-loop-thread-p loop) :end-run)
                         ((and first (null runner)) :finish)
                         (t (when first
                              (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop)))
