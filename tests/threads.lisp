@@ -6,7 +6,7 @@
   "A thread that makes a loop and runs N timers and N defers on it, re-armed
    from their callbacks. → the thread; its result is the count of callbacks
    that ran, or the condition that stopped it."
-  (bt:make-thread
+  (stack-concurrency:make-thread
    (lambda ()
      (handler-case
          (let* ((eb (make-libev-backend))
@@ -29,14 +29,8 @@
 
 (defun %join-within (thread seconds)
   "Join THREAD, or :TIMEOUT after SECONDS (a hang fails, never blocks)."
-  (loop with end = (+ (get-internal-real-time)
-                      (* seconds internal-time-units-per-second))
-        while (and (bt:thread-alive-p thread)
-                   (< (get-internal-real-time) end))
-        do (sleep 0.01))
-  (if (bt:thread-alive-p thread)
-      :timeout
-      (bt:join-thread thread)))
+  (handler-case (stack-concurrency:join-thread thread :timeout seconds)
+    (stack-concurrency:join-timeout () :timeout)))
 
 #-windows
 (deftest loops-on-several-threads
@@ -63,16 +57,16 @@
              (lambda ()
                (setf wakers
                      (loop for i below threads
-                           collect (bt:make-thread
+                           collect (stack-concurrency:make-thread
                                     (lambda ()
                                       (dotimes (k per)
                                         (wake-call eb el (lambda () (incf ran)))))
                                     :name "waker")))
                ;; STOP queued after every waker is done: whatever was queued
                ;; before it runs first, in its batch or an earlier one
-               (bt:make-thread
+               (stack-concurrency:make-thread
                 (lambda ()
-                  (mapc #'bt:join-thread wakers)
+                  (mapc #'stack-concurrency:join-thread wakers)
                   (wake-call eb el (lambda () (stop eb el))))
                 :name "stopper")))
            (run eb el :stop-when-idle nil)

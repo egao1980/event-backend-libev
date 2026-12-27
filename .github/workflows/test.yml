@@ -44,6 +44,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: build-libev.sh refuses a changed tarball
+        run: ./scripts/test-build-libev.sh
+
       - name: Install libev (Linux)
         if: runner.os == 'Linux'
         run: |

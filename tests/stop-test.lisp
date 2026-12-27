@@ -20,3 +20,21 @@
            (run eb el :stop-when-idle t)
            (ok (equal '(:timer) seen) "the stop was used up"))
       (close-loop el))))
+
+;; #55: *EVENT-LOOP* bound by hand does not make this the loop's thread.
+#-windows
+(deftest stop-from-another-thread-with-loop-bound
+  (let* ((eb (make-libev-backend))
+         (el (make-event-loop eb))
+         (inside (stack-concurrency:make-semaphore)))
+    (wake-call eb el (lambda () (stack-concurrency:signal-semaphore inside)))
+    (let ((runner (stack-concurrency:make-thread
+                   (lambda () (run eb el :stop-when-idle nil) :returned))))
+      (unwind-protect
+           (progn
+             (stack-concurrency:wait-on-semaphore inside :timeout 5)
+             (sleep 0.05)               ; let it block again
+             (with-event-loop-var (el)
+               (stop eb el))
+             (ok (eq :returned (%join-within runner 3)) "RUN returns"))
+        (close-event-loop eb el)))))
