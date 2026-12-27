@@ -80,6 +80,7 @@ In this order: a task queues its callback, then stops counting."
    ;; ev_run's return on STOP from one on idle. Loop thread only.
    (work-ref :initform nil :accessor libev-loop-work-ref-p)
    (stopped :initform nil :accessor libev-loop-stopped-p)
+   (escaped :initform nil :accessor libev-loop-escaped)
    (submit-pool :initform nil :accessor libev-loop-submit-pool)
    ;; #31: DEFER's FIFO, (handle . function) entries oldest first, drained by
    ;; one idle watcher per loop (DEFER-IDLE, made on first use). Loop thread only.
@@ -107,6 +108,30 @@ callbacks (#27).")))
       (executor-shutdown pool :wait t)
       (setf (libev-loop-submit-pool loop) nil))))
 
+(defun %break-loop (loop &optional (how +evbreak-one+))
+  "End the ev_run of LOOP that is on this thread's stack."
+  (setf (libev-loop-stopped-p loop) t)
+  (ev-break (libev-loop-ptr loop) how))
+
+(defun %call-back (kind function &rest arguments)
+  "Call FUNCTION from a callback of *EV-LOOP*. Its conditions do not unwind
+through libev's C frames (#52): an ERROR is a warning; any other
+SERIOUS-CONDITION ends the run, and %EV-RUN signals it."
+  (handler-case
+      (handler-case (apply function arguments)
+        (error (e) (warn "~A callback error: ~A" kind e)))
+    (serious-condition (c)
+      (unless (libev-loop-escaped *ev-loop*)
+        (setf (libev-loop-escaped *ev-loop*) c))
+      (%break-loop *ev-loop*))))
+
+(defun %ev-run (loop)
+  "ev_run LOOP, then signal the condition a callback left (%CALL-BACK)."
+  (ev-run (libev-loop-ptr loop) 0)
+  (let ((escaped (shiftf (libev-loop-escaped loop) nil)))
+    (when escaped
+      (error escaped))))
+
 (defcallback %ev-timer-cb :void ((loop :pointer) (w :pointer) (revents :int))
   ;; #51: the watcher goes before the callback runs. Freed after it, W can be
   ;; the address of a watcher the callback has just started.
@@ -117,7 +142,7 @@ callbacks (#27).")))
       (let ((fn (getf (cdr entry) :fn))
             (eh (getf (cdr entry) :event-handle)))
         (cancel (event-loop-backend lp) eh)
-        (funcall fn)))))
+        (%call-back "timer" fn)))))
 
 (defun %defer-enqueue (loop entry)
   (let ((cell (list entry)))
@@ -148,7 +173,7 @@ callbacks (#27).")))
                do (destructuring-bind (eh . fn) (pop batch)
                     (unless (event-handle-canceled-p eh)
                       (%defer-done eh)
-                      (funcall fn))))
+                      (%call-back "defer" fn))))
       (when lp
         (when batch
           (setf (cdr (last batch)) (libev-loop-defer-queue lp)
@@ -172,9 +197,7 @@ callbacks (#27).")))
       (let ((ev-loop (getf (cdr entry) :loop)))
         (loop for fn in (nreverse (%steal-wake-queue ev-loop))
               until (libev-loop-closing-p ev-loop)
-              do (handler-case (funcall fn)
-                   (error (e)
-                     (warn "wake callback error: ~A" e))))
+              do (%call-back "wake" fn))
         (if (libev-loop-closing-p ev-loop)
             (%end-run-to-close ev-loop)
             (unless (%work-pending-p ev-loop)
@@ -189,7 +212,7 @@ callbacks (#27).")))
              (eh (getf data :event-handle))
              (status (if (logtest revents +ev-error+) :error :ok)))
         (when (and fn eh (not (event-handle-canceled-p eh)))
-          (funcall fn status))))))
+          (%call-back "io" fn status))))))
 
 (defmethod make-event-loop ((backend libev-backend) &key)
   (let* ((loop-ptr (ev-loop-new 0))
@@ -219,7 +242,7 @@ again after ev_run for one that raced its return."
                  (not (libev-loop-work-ref-p loop)))
         (setf (libev-loop-work-ref-p loop) t)
         (ev-ref loop-ptr))
-      (ev-run loop-ptr 0)
+      (%ev-run loop)
       (when (or (libev-loop-stopped-p loop)
                 (not (%work-pending-p loop)))
         (return)))))
@@ -239,7 +262,7 @@ again after ev_run for one that raced its return."
       (unwind-protect
            (if stop-when-idle
                (%run-until-idle loop)
-               (ev-run loop-ptr 0))
+               (%ev-run loop))
         ;; Before RUNNER goes and LOOP may be destroyed (#35).
         (if stop-when-idle
             (%drop-work-ref loop)
@@ -249,11 +272,6 @@ again after ev_run for one that raced its return."
                 (and (libev-loop-closing-p loop) (null outer)))
           (%finish-close loop)))))
   loop)
-
-(defun %break-loop (loop &optional (how +evbreak-one+))
-  "End the ev_run of LOOP that is on this thread's stack."
-  (setf (libev-loop-stopped-p loop) t)
-  (ev-break (libev-loop-ptr loop) how))
 
 (defmethod stop ((backend libev-backend) (loop libev-loop))
   "Stop LOOP. Safe from any thread: ev_break is only valid inside ev_run
