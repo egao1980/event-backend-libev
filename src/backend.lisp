@@ -347,6 +347,9 @@ closing stops anyway."
   (when (eq direction :none)
     (error 'event-io-error
            :message "register-io DIRECTION cannot be :none (use update-io)"))
+  (unless (typep fd '(unsigned-byte 31))    ; a C int; libev aborts below 0 (#56)
+    (error 'event-io-error
+           :message (format nil "register-io: ~S is not a file descriptor" fd)))
   (let* ((ptr (foreign-alloc :uint8 :count (foreign-type-size '(:struct ev-io))))
          (eh (make-instance 'libev-handle :loop loop :ptr ptr :kind :io))
          (events (%ev-io-events direction)))

@@ -106,3 +106,19 @@ to get a callback on a loop."
                  (serious-condition (c) c))
                'fatal-in-callback))
     (ok (%closed-p eb el))))
+
+;; #56: ev_io_start aborts the process on a negative descriptor.
+#-windows
+(deftest register-io-refuses-what-is-no-descriptor
+  (let* ((eb (make-libev-backend))
+         (el (make-event-loop eb))
+         (ran nil))
+    (unwind-protect
+         (progn
+           (dolist (fd (list -1 nil (expt 2 31)))
+             (ok (signals (register-io eb el fd :read #'list) 'event-io-error)
+                 (format nil "~S" fd)))
+           (sleep* eb el 0.001 :callback (lambda () (setf ran t)))
+           (run eb el)
+           (ok ran "the loop still runs"))
+      (close-event-loop eb el))))
