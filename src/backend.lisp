@@ -54,8 +54,6 @@ In this order: a task queues its callback, then stops counting."
   (:default-initargs :name "libev"))
 
 (defun make-libev-backend ()
-  #+windows (error 'unsupported-operation
-                   :message "libev backend is Unix-only (no Windows)")
   (make-instance 'libev-backend))
 
 #-windows
