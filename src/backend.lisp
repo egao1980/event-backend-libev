@@ -107,10 +107,12 @@ one, and none is made once CLOSE-LOOP has begun (#53)."
                              (backend-name (event-loop-backend loop))))))))
 
 (defun %shutdown-submit-pool (loop)
+  "Stop LOOP's submit pool without joining it (#54): a worker ends when its
+thunk returns, and thunks not started never run."
   (let ((pool (stack-concurrency:with-lock ((%state-lock loop))
                 (shiftf (libev-loop-submit-pool loop) nil))))
     (when pool
-      (executor-shutdown pool :wait t))))
+      (executor-shutdown pool :wait nil))))
 
 (defun %on-loop-thread-p (loop)
   "True inside a callback of LOOP. *EVENT-LOOP* does not tell: any thread can
