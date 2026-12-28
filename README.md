@@ -31,6 +31,8 @@ A default `run` waits for queued `wake-call`s and for `submit` tasks and their c
 
 An error in a callback is a warning and the loop goes on, as with libuv. Any other serious condition comes out of `run` (0.3.0, [#52](https://github.com/egao1980/event-backend-libev/issues/52)).
 
+Since 0.4.0 `stop`, `wake`, `wake-call`, `close-event-loop` and the wake queue are event-protocol's (0.11.0), shared with libuv and nio, and so are their tests.
+
 ## Overlay
 
 ```bash

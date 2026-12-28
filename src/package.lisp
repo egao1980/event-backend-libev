@@ -7,7 +7,6 @@
   (:export #:libev-backend
            #:make-libev-backend
            #:wake-call
-           #:close-loop
            #:libev-loop
            #:libev-handle))
 (in-package #:event-backend-libev)
