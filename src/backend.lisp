@@ -7,7 +7,7 @@
 ;;; threads (as event-backend-libuv #31).
 
 (defvar *ev-loop* nil
-  "The LIBEV-LOOP whose ev_run is on this thread's stack (bound by RUN).")
+  "The LIBEV-LOOP whose ev_run is on this thread's stack (bound by %EV-RUN).")
 
 (defun %addr (ptr) (pointer-address ptr))
 
@@ -20,34 +20,6 @@
 
 (defun %lookup (loop ptr)
   (and loop (gethash (%addr ptr) (libev-loop-callbacks loop))))
-
-(defun %loop-shut-p (loop)
-  "True once CLOSE-LOOP has started on LOOP (closing) or finished (closed)."
-  (or (libev-loop-closing-p loop) (libev-loop-closed-p loop)))
-
-(defun %ensure-loop-open (loop)
-  (when (%loop-shut-p loop)
-    (error 'event-loop-error :message "event loop is closed"))
-  loop)
-
-;;; The wake queue: an atomic-protocol stack, pushed from any thread, emptied
-;;; by the loop thread. Until 0.2.5 it was a plain PUSH / SHIFTF off SBCL: a
-;;; push between the loop's read and clear was lost (as event-backend-libuv,
-;;; python-backend-cffi#48).
-(defun %steal-wake-queue (loop)
-  "Atomically take and clear LOOP's wake-queue (newest-first)."
-  (stack-atomic:atomic-pop-all (%wake-queue loop)))
-
-(defun %push-wake-queue (loop function)
-  "Atomically push FUNCTION onto LOOP's wake-queue."
-  (stack-atomic:atomic-push function (%wake-queue loop))
-  function)
-
-(defun %work-pending-p (loop)
-  "True while a SUBMIT task of LOOP is not finished or a WAKE-CALL is queued.
-In this order: a task queues its callback, then stops counting."
-  (or (submitted-work-p loop)
-      (not (null (stack-atomic:atomic-reference-value (%wake-queue loop))))))
 
 (defclass libev-backend (event-backend)
   ()
@@ -62,23 +34,10 @@ In this order: a task queues its callback, then stops counting."
 (defclass libev-loop (event-loop)
   ((ptr :initarg :ptr :reader libev-loop-ptr)
    (async :initarg :async :reader libev-loop-async)
-   (wake-queue :initform (stack-atomic:make-atomic-reference :value '()) :reader %wake-queue)
-   ;; #35: STATE-LOCK guards RUNNER, CLOSING, CLOSED and each send to ASYNC.
-   ;; Whoever finds CLOSING set and RUNNER gone under it frees the loop: RUN
-   ;; when it leaves, else CLOSE-LOOP. The others wait for CLOSED-CV.
-   (state-lock :initform (stack-concurrency:make-lock :name "libev-loop state")
-               :reader %state-lock)
-   (closed-cv :initform (stack-concurrency:make-condition-variable :name "libev-loop closed")
-              :reader %closed-cv)
-   (runner :initform nil :accessor libev-loop-runner
-           :documentation "The thread inside RUN, or NIL.")
-   (closing :initform nil :accessor libev-loop-closing-p)
-   (closed :initform nil :accessor libev-loop-closed-p)
-   ;; #45: a default RUN holds an ev_ref while %WORK-PENDING-P, and must tell
-   ;; ev_run's return on STOP from one on idle. Loop thread only.
+   ;; #45: a default RUN holds an ev_ref while EVENT-LOOP-WORK-PENDING-P, and
+   ;; must tell ev_run's return on STOP from one on idle. Loop thread only.
    (work-ref :initform nil :accessor libev-loop-work-ref-p)
    (stopped :initform nil :accessor libev-loop-stopped-p)
-   (escaped :initform nil :accessor libev-loop-escaped)
    (submit-pool :initform nil :accessor libev-loop-submit-pool)
    ;; #31: DEFER's FIFO, (handle . function) entries oldest first, drained by
    ;; one idle watcher per loop (DEFER-IDLE, made on first use). Loop thread only.
@@ -94,10 +53,8 @@ callbacks (#27).")))
    (kind :initarg :kind :reader libev-handle-kind)))
 
 (defun %ensure-submit-pool (loop)
-  "LOOP's submit pool, made on first use. Under STATE-LOCK: two threads share
-one, and none is made once CLOSE-LOOP has begun (#53)."
-  (stack-concurrency:with-lock ((%state-lock loop))
-    (%ensure-loop-open loop)
+  "LOOP's submit pool, made on first use, and never once a close has begun (#53)."
+  (with-open-event-loop (loop)
     (or (libev-loop-submit-pool loop)
         (setf (libev-loop-submit-pool loop)
               (make-thread-pool
@@ -107,39 +64,18 @@ one, and none is made once CLOSE-LOOP has begun (#53)."
 (defun %shutdown-submit-pool (loop)
   "Stop LOOP's submit pool without joining it (#54): a worker ends when its
 thunk returns, and thunks not started never run."
-  (let ((pool (stack-concurrency:with-lock ((%state-lock loop))
-                (shiftf (libev-loop-submit-pool loop) nil))))
+  (let ((pool (shiftf (libev-loop-submit-pool loop) nil)))
     (when pool
       (executor-shutdown pool :wait nil))))
 
-(defun %on-loop-thread-p (loop)
-  "True inside a callback of LOOP. *EVENT-LOOP* does not tell: any thread can
-bind it (#55)."
-  (eq (libev-loop-runner loop) (stack-concurrency:current-thread)))
-
-(defun %break-loop (loop &optional (how +evbreak-one+))
-  "End the ev_run of LOOP that is on this thread's stack."
+(defmethod break-event-loop ((backend libev-backend) (loop libev-loop))
   (setf (libev-loop-stopped-p loop) t)
-  (ev-break (libev-loop-ptr loop) how))
-
-(defun %call-back (kind function &rest arguments)
-  "Call FUNCTION from a callback of *EV-LOOP*. Its conditions do not unwind
-through libev's C frames (#52): an ERROR is a warning; any other
-SERIOUS-CONDITION ends the run, and %EV-RUN signals it."
-  (handler-case
-      (handler-case (apply function arguments)
-        (error (e) (warn "~A callback error: ~A" kind e)))
-    (serious-condition (c)
-      (unless (libev-loop-escaped *ev-loop*)
-        (setf (libev-loop-escaped *ev-loop*) c))
-      (%break-loop *ev-loop*))))
+  (ev-break (libev-loop-ptr loop) +evbreak-one+))
 
 (defun %ev-run (loop)
-  "ev_run LOOP, then signal the condition a callback left (%CALL-BACK)."
-  (ev-run (libev-loop-ptr loop) 0)
-  (let ((escaped (shiftf (libev-loop-escaped loop) nil)))
-    (when escaped
-      (error escaped))))
+  "ev_run LOOP with *EV-LOOP* bound, for the callbacks."
+  (let ((*ev-loop* loop))
+    (ev-run (libev-loop-ptr loop) 0)))
 
 (defcallback %ev-timer-cb :void ((loop :pointer) (w :pointer) (revents :int))
   ;; #51: the watcher goes before the callback runs. Freed after it, W can be
@@ -151,7 +87,7 @@ SERIOUS-CONDITION ends the run, and %EV-RUN signals it."
       (let ((fn (getf (cdr entry) :fn))
             (eh (getf (cdr entry) :event-handle)))
         (cancel (event-loop-backend lp) eh)
-        (%call-back "timer" fn)))))
+        (call-event-callback lp "timer" fn)))))
 
 (defun %defer-enqueue (loop entry)
   (let ((cell (list entry)))
@@ -173,26 +109,17 @@ SERIOUS-CONDITION ends the run, and %EV-RUN signals it."
 (defcallback %ev-defer-cb :void ((loop :pointer) (w :pointer) (revents :int))
   ;; #31: one idle watcher per loop runs the entries queued when it fires, in
   ;; order; an entry deferred meanwhile runs on a later iteration (asyncio
-  ;; call_soon). A non-local exit or a close puts the entries not run back.
+  ;; call_soon).
   (declare (ignore loop revents))
-  (let* ((lp *ev-loop*)
-         (batch (and lp (%defer-take-all lp))))
-    (unwind-protect
-         (loop while (and batch (not (libev-loop-closing-p lp)))
-               do (destructuring-bind (eh . fn) (pop batch)
-                    (unless (event-handle-canceled-p eh)
-                      (%defer-done eh)
-                      (%call-back "defer" fn))))
-      (when lp
-        (when batch
-          (setf (cdr (last batch)) (libev-loop-defer-queue lp)
-                (libev-loop-defer-queue lp) batch)
-          (unless (libev-loop-defer-tail lp)
-            (setf (libev-loop-defer-tail lp) (last batch))))
-        (when (and (null (libev-loop-defer-queue lp))
-                   (libev-loop-defer-idle lp)
-                   (pointer-eq w (libev-loop-defer-idle lp)))
-          (ev-idle-stop (libev-loop-ptr lp) w))))))
+  (let ((lp *ev-loop*))
+    (loop for (eh . fn) in (%defer-take-all lp)
+          until (event-loop-closed-p lp)
+          unless (event-handle-canceled-p eh)
+            do (%defer-done eh)
+               (call-event-callback lp "defer" fn))
+    ;; A close has freed the watcher.
+    (unless (or (event-loop-closed-p lp) (libev-loop-defer-queue lp))
+      (ev-idle-stop (libev-loop-ptr lp) w))))
 
 (defun %drop-work-ref (loop)
   (when (libev-loop-work-ref-p loop)
@@ -200,17 +127,10 @@ SERIOUS-CONDITION ends the run, and %EV-RUN signals it."
     (ev-unref (libev-loop-ptr loop))))
 
 (defcallback %ev-async-cb :void ((loop :pointer) (w :pointer) (revents :int))
-  (declare (ignore loop revents))
-  (let ((entry (%lookup *ev-loop* w)))
-    (when entry
-      (let ((ev-loop (getf (cdr entry) :loop)))
-        (loop for fn in (nreverse (%steal-wake-queue ev-loop))
-              until (libev-loop-closing-p ev-loop)
-              do (%call-back "wake" fn))
-        (if (libev-loop-closing-p ev-loop)
-            (%end-run-to-close ev-loop)
-            (unless (%work-pending-p ev-loop)
-              (%drop-work-ref ev-loop)))))))
+  (declare (ignore loop w revents))
+  (run-wake-calls *ev-loop*)
+  (unless (event-loop-work-pending-p *ev-loop*)
+    (%drop-work-ref *ev-loop*)))
 
 (defcallback %ev-io-cb :void ((loop :pointer) (w :pointer) (revents :int))
   (declare (ignore loop))
@@ -221,7 +141,7 @@ SERIOUS-CONDITION ends the run, and %EV-RUN signals it."
              (eh (getf data :event-handle))
              (status (if (logtest revents +ev-error+) :error :ok)))
         (when (and fn eh (not (event-handle-canceled-p eh)))
-          (%call-back "io" fn status))))))
+          (call-event-callback *ev-loop* "io" fn status))))))
 
 (defmethod make-event-loop ((backend libev-backend) &key)
   (let* ((loop-ptr (ev-loop-new 0))
@@ -247,52 +167,28 @@ callbacks or submitted work idle (#45). Hold a ref while there are any; look
 again after ev_run for one that raced its return."
   (let ((loop-ptr (libev-loop-ptr loop)))
     (loop
-      (when (and (%work-pending-p loop)
+      (when (and (event-loop-work-pending-p loop)
                  (not (libev-loop-work-ref-p loop)))
         (setf (libev-loop-work-ref-p loop) t)
         (ev-ref loop-ptr))
       (%ev-run loop)
       (when (or (libev-loop-stopped-p loop)
-                (not (%work-pending-p loop)))
+                (not (event-loop-work-pending-p loop)))
         (return)))))
 
 (defmethod run ((backend libev-backend) (loop libev-loop) &key (stop-when-idle t))
-  (with-event-loop-var (loop)
-    (let ((loop-ptr (libev-loop-ptr loop))
-          (*ev-loop* loop)
-          (outer nil))                  ; set by a RUN inside a callback of LOOP
-      (stack-concurrency:with-lock ((%state-lock loop))
-        (%ensure-loop-open loop)
-        (setf outer (libev-loop-runner loop)
-              (libev-loop-runner loop) (stack-concurrency:current-thread)))
-      (setf (libev-loop-stopped-p loop) nil)
+  (with-event-loop-run (backend loop)
+    (let ((loop-ptr (libev-loop-ptr loop)))
       (unless stop-when-idle
         (ev-ref loop-ptr))
       (unwind-protect
            (if stop-when-idle
                (%run-until-idle loop)
                (%ev-run loop))
-        ;; Before RUNNER goes and LOOP may be destroyed (#35).
         (if stop-when-idle
             (%drop-work-ref loop)
             (ev-unref loop-ptr))
-        (when (stack-concurrency:with-lock ((%state-lock loop))
-                (setf (libev-loop-runner loop) outer)
-                (and (libev-loop-closing-p loop) (null outer)))
-          (%finish-close loop)))))
-  loop)
-
-(defmethod stop ((backend libev-backend) (loop libev-loop))
-  "Stop LOOP. Safe from any thread: ev_break is only valid inside ev_run
-callbacks, so other calls are routed through the async wake watcher. On a loop
-that is not running the routed stop waits in the wake queue, so the next RUN
-returns at once and uses it up (event-protocol STOP; #37). A loop that is
-closing stops anyway."
-  (cond ((and (libev-loop-closing-p loop) (not (libev-loop-closed-p loop))))
-        ((%on-loop-thread-p loop)
-         (%break-loop loop))
-        (t (wake-call backend loop (lambda () (%break-loop loop)))))
-  loop)
+        (setf (libev-loop-stopped-p loop) nil)))))
 
 (defun %ensure-defer-idle (loop)
   "LOOP's one DEFER idle watcher, made on first use."
@@ -303,7 +199,7 @@ closing stops anyway."
 
 (defmethod defer ((backend libev-backend) (loop libev-loop) function &key)
   "#31: FUNCTION runs after the functions deferred before it (FIFO)."
-  (%ensure-loop-open loop)
+  (check-event-loop-open loop)
   (let ((idle (%ensure-defer-idle loop))
         (eh (make-instance 'libev-handle :loop loop :ptr (cffi:null-pointer) :kind :deferred)))
     (%defer-enqueue loop (cons eh function))
@@ -311,7 +207,7 @@ closing stops anyway."
     eh))
 
 (defmethod sleep* ((backend libev-backend) (loop libev-loop) seconds &key callback)
-  (%ensure-loop-open loop)
+  (check-event-loop-open loop)
   (let* ((ptr (foreign-alloc :uint8 :count (foreign-type-size '(:struct ev-timer))))
          (eh (make-instance 'libev-handle :loop loop :ptr ptr :kind :timer))
          (fn (or callback (lambda ()))))
@@ -331,7 +227,6 @@ closing stops anyway."
     (when (and (pointerp ptr) (not (null-pointer-p ptr)) (%lookup loop ptr))
       (case (libev-handle-kind handle)
         (:timer (ignore-errors (ev-timer-stop (libev-loop-ptr loop) ptr)))
-        (:idle (ignore-errors (ev-idle-stop (libev-loop-ptr loop) ptr)))
         (:io (ignore-errors (ev-io-stop (libev-loop-ptr loop) ptr))))
       (%unregister loop ptr)
       (ignore-errors (foreign-free ptr))
@@ -347,7 +242,7 @@ closing stops anyway."
     (:read-write (logior +ev-read+ +ev-write+))))
 
 (defmethod register-io ((backend libev-backend) (loop libev-loop) fd direction callback &key)
-  (%ensure-loop-open loop)
+  (check-event-loop-open loop)
   (when (eq direction :none)
     (error 'event-io-error
            :message "register-io DIRECTION cannot be :none (use update-io)"))
@@ -386,77 +281,25 @@ closing stops anyway."
       (ev-io-start (libev-loop-ptr loop) ptr))
     handle))
 
-(defun %send-wake (loop &optional (function nil queue-p))
-  ;; The loop may run FUNCTION as soon as it is queued. Check only before
-  ;; publishing it, and keep the native watcher alive through the send.
-  (stack-concurrency:with-lock ((%state-lock loop))
-    (%ensure-loop-open loop)
-    (when queue-p
-      (%push-wake-queue loop function))
-    (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop)))
-  loop)
+(defmethod signal-event-loop ((backend libev-backend) (loop libev-loop))
+  (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop)))
 
-(defmethod wake ((backend libev-backend) (loop libev-loop))
-  (%send-wake loop))
-
-(defmethod wake-call ((backend libev-backend) (loop libev-loop) function)
-  (%send-wake loop function))
-
-(defun %cancel-all (loop)
-  "Cancel everything scheduled on LOOP. On its thread, or once no RUN is left."
-  (let ((backend (event-loop-backend loop))
-        (idle (libev-loop-defer-idle loop)))
-    (dolist (handle (loop for (nil . data) being the hash-values of (libev-loop-callbacks loop)
-                          when (getf data :event-handle) collect it))
-      (cancel backend handle))
-    (dolist (entry (%defer-take-all loop))
-      (cancel backend (car entry)))
+(defmethod cancel-event-handles ((backend libev-backend) (loop libev-loop))
+  (%shutdown-submit-pool loop)
+  (dolist (handle (loop for (nil . data) being the hash-values of (libev-loop-callbacks loop)
+                        when (getf data :event-handle) collect it))
+    (cancel backend handle))
+  (dolist (entry (%defer-take-all loop))
+    (cancel backend (car entry)))
+  (let ((idle (shiftf (libev-loop-defer-idle loop) nil)))
     (when idle
       (ev-idle-stop (libev-loop-ptr loop) idle)
-      (foreign-free idle)
-      (setf (libev-loop-defer-idle loop) nil))))
+      (foreign-free idle))))
 
-(defun %end-run-to-close (loop)
-  "In a callback of LOOP, which is closing: nothing more runs, and RUN returns
-and frees it."
-  (%cancel-all loop)
-  (%break-loop loop +evbreak-all+))
-
-(defun %finish-close (loop)
-  "Free LOOP. RUNNER is NIL and CLOSING set, so one thread gets here."
-  (%cancel-all loop)
-  (stack-concurrency:with-lock ((%state-lock loop))
-    (let ((async (libev-loop-async loop))
-          (ptr (libev-loop-ptr loop)))
-      (ev-async-stop ptr async)
-      (%unregister loop async)
-      (foreign-free async)
-      (ev-loop-destroy ptr)
-      (setf (libev-loop-closed-p loop) t)))
-  (stack-concurrency:condition-broadcast (%closed-cv loop)))
-
-(defun close-loop (loop)
-  "Close LOOP from any thread. While it is in RUN, that RUN ends and frees it:
-this waits for that, except on the loop's own thread, where it returns at once."
-  (let ((next (stack-concurrency:with-lock ((%state-lock loop))
-                (let ((first (not (libev-loop-closing-p loop))))
-                  (setf (libev-loop-closing-p loop) t)
-                  (cond ((libev-loop-closed-p loop) :done)
-                        ((%on-loop-thread-p loop) :end-run)
-                        ((and first (null (libev-loop-runner loop))) :finish)
-                        (t (when first
-                             (ev-async-send (libev-loop-ptr loop) (libev-loop-async loop)))
-                           :wait))))))
-    (%shutdown-submit-pool loop)
-    (ecase next
-      (:done)
-      (:end-run (%end-run-to-close loop))
-      (:finish (%finish-close loop))
-      (:wait (stack-concurrency:with-lock ((%state-lock loop))
-               (loop until (libev-loop-closed-p loop)
-                     do (stack-concurrency:condition-wait (%closed-cv loop)
-                                                          (%state-lock loop)))))))
-  loop)
-
-(defmethod close-event-loop ((backend libev-backend) (loop libev-loop))
-  (close-loop loop))
+(defmethod release-event-loop ((backend libev-backend) (loop libev-loop))
+  (let ((async (libev-loop-async loop))
+        (ptr (libev-loop-ptr loop)))
+    (ev-async-stop ptr async)
+    (%unregister loop async)
+    (foreign-free async)
+    (ev-loop-destroy ptr)))

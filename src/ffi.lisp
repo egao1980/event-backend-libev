@@ -9,8 +9,6 @@
 (defparameter +evrun-nowait+ (foreign-enum-value 'ev-run-flags :nowait))
 (defparameter +evrun-once+ (foreign-enum-value 'ev-run-flags :once))
 (defparameter +evbreak-one+ (foreign-enum-value 'ev-break-how :one))
-(defparameter +evbreak-all+ (foreign-enum-value 'ev-break-how :all))
-
 ; libev itself is loaded at ASDF load by the (:native-library "ev") component.
 
 (defcfun ("ev_loop_new" ev-loop-new) :pointer (flags :unsigned-int))
